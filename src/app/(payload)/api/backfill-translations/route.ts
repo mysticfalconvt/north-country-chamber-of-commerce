@@ -5,6 +5,7 @@ import {
   translateToFrench,
   translateLexicalJSON,
   isTranslationAvailable,
+  TranslationFailedError,
 } from '@/utilities/translate'
 import { headers } from 'next/headers'
 
@@ -186,10 +187,10 @@ export async function POST(req: Request) {
           )
 
           const stats = {
-            pages: { total: 0, translated: 0, skipped: 0 },
-            events: { total: 0, translated: 0, skipped: 0 },
-            news: { total: 0, translated: 0, skipped: 0 },
-            businesses: { total: 0, translated: 0, skipped: 0 },
+            pages: { total: 0, translated: 0, skipped: 0, failed: 0 },
+            events: { total: 0, translated: 0, skipped: 0, failed: 0 },
+            news: { total: 0, translated: 0, skipped: 0, failed: 0 },
+            businesses: { total: 0, translated: 0, skipped: 0, failed: 0 },
             header: { translated: false },
             footer: { translated: false },
           }
@@ -206,214 +207,8 @@ export async function POST(req: Request) {
           stats.pages.total = pages.totalDocs
 
           for (const page of pages.docs) {
-            // Check if French version exists (only if not forcing)
-            if (!force) {
-              try {
-                const frenchPage = await payload.findByID({
-                  collection: 'pages',
-                  id: page.id,
-                  locale: 'fr',
-                  depth: 0,
-                })
-
-                // Check if French title exists
-                // When fetching with locale 'fr', title is a string, not a localized object
-                const hasFrenchTitle = frenchPage.title && typeof frenchPage.title === 'string'
-
-                // Check if French layout exists
-                const hasFrenchLayout =
-                  frenchPage.layout &&
-                  Array.isArray(frenchPage.layout) &&
-                  frenchPage.layout.length > 0
-
-                if (hasFrenchTitle && hasFrenchLayout) {
-                  stats.pages.skipped++
-                  continue // Skip this page
-                }
-              } catch (_error) {
-                // French page might not exist yet, continue with translation
-              }
-            }
-
-            let needsUpdate = false
-            const updateData: any = {}
-
-            // Get page title - when fetched with locale 'en', title is a string
-            const pageTitle =
-              typeof page.title === 'string' ? page.title : (page.title as { en?: string })?.en
-            if (pageTitle) {
-              // Check if we need to translate title
-              if (force) {
-                sendProgress(controller, `  Translating page "${pageTitle}" title...`)
-                updateData.title = await translateToFrench(pageTitle)
-                needsUpdate = true
-              } else {
-                // Check if French title exists
-                try {
-                  const frenchPage = await payload.findByID({
-                    collection: 'pages',
-                    id: page.id,
-                    locale: 'fr',
-                    depth: 0,
-                  })
-                  // When fetching with locale 'fr', title is a string
-                  const frenchTitle =
-                    typeof frenchPage.title === 'string'
-                      ? frenchPage.title
-                      : (frenchPage.title as { fr?: string })?.fr
-                  if (!frenchTitle) {
-                    sendProgress(controller, `  Translating page "${pageTitle}" title...`)
-                    updateData.title = await translateToFrench(pageTitle)
-                    needsUpdate = true
-                  }
-                } catch (_error) {
-                  // No French version, translate it
-                  sendProgress(controller, `  Translating page "${pageTitle}" title...`)
-                  updateData.title = await translateToFrench(pageTitle)
-                  needsUpdate = true
-                }
-              }
-            }
-
-            // Check and translate hero
-            // Hero has localized fields: richText and links[].link.label
-            // When updating with locale 'fr', we need to provide the full structure
-            if (page.hero) {
-              let heroNeedsUpdate = false
-              const heroUpdate: any = {
-                type: page.hero.type, // Keep non-localized fields
-                media: page.hero.media, // Keep media reference
-              }
-
-              // Check if hero richText needs translation
-              if (page.hero.richText) {
-                const needsRichText =
-                  force ||
-                  !(await checkFrenchField(payload, 'pages', page.id, 'hero.richText', force))
-                if (needsRichText) {
-                  sendProgress(
-                    controller,
-                    `  Translating page "${pageTitle || page.id}" hero richText...`,
-                  )
-                  heroUpdate.richText = await translateLexicalJSON(page.hero.richText)
-                  heroNeedsUpdate = true
-                } else {
-                  // Keep existing richText if not translating
-                  heroUpdate.richText = page.hero.richText
-                }
-              }
-
-              // Check if hero links need translation
-              if (page.hero.links && Array.isArray(page.hero.links) && page.hero.links.length > 0) {
-                // Check if French links exist
-                let needsLinks = force
-                if (!force) {
-                  try {
-                    const frenchPage = await payload.findByID({
-                      collection: 'pages',
-                      id: page.id,
-                      locale: 'fr',
-                      depth: 0,
-                    })
-                    const hasFrenchLinks =
-                      frenchPage.hero?.links &&
-                      Array.isArray(frenchPage.hero.links) &&
-                      frenchPage.hero.links.length > 0 &&
-                      frenchPage.hero.links.every((link: any) => {
-                        const label =
-                          typeof link.link?.label === 'string'
-                            ? link.link.label
-                            : (link.link?.label as { fr?: string })?.fr
-                        return !!label
-                      })
-                    needsLinks = !hasFrenchLinks
-                  } catch (_error) {
-                    needsLinks = true
-                  }
-                }
-
-                if (needsLinks) {
-                  sendProgress(
-                    controller,
-                    `  Translating page "${pageTitle || page.id}" hero links (${page.hero.links.length} links)...`,
-                  )
-                  heroUpdate.links = await Promise.all(
-                    page.hero.links.map(async (linkItem: any, index: number) => {
-                      console.log(
-                        `[backfill-translations] Original link ${index + 1}:`,
-                        JSON.stringify(linkItem, null, 2),
-                      )
-
-                      // IMPORTANT: Preserve the original link structure including ID
-                      // Only translate the label field - keep everything else intact
-                      const translatedLink: any = {
-                        ...linkItem, // Keep id and all other fields
-                        link: {
-                          ...linkItem.link, // Keep all link fields including non-localized ones
-                        },
-                      }
-
-                      // Translate the label (localized field, required)
-                      // When fetching with locale 'en', label is a string
-                      const label =
-                        typeof linkItem.link?.label === 'string'
-                          ? linkItem.link.label
-                          : (linkItem.link?.label as { en?: string })?.en
-
-                      console.log(
-                        `[backfill-translations] Link ${index + 1} original label:`,
-                        label,
-                      )
-
-                      if (label) {
-                        const translatedLabel = await translateToFrench(label)
-                        translatedLink.link.label = translatedLabel
-                        console.log(
-                          `[backfill-translations] Link ${index + 1} translated label:`,
-                          translatedLabel,
-                        )
-                      } else {
-                        // If no label found, use empty string (shouldn't happen but be safe)
-                        console.warn(`[backfill-translations] Link ${index + 1} has no label!`)
-                        translatedLink.link.label = ''
-                      }
-
-                      console.log(
-                        `[backfill-translations] Link ${index + 1} final structure:`,
-                        JSON.stringify(translatedLink, null, 2),
-                      )
-
-                      return translatedLink
-                    }),
-                  )
-                  console.log(
-                    `[backfill-translations] All translated links:`,
-                    JSON.stringify(heroUpdate.links, null, 2),
-                  )
-                  heroNeedsUpdate = true
-                } else {
-                  // Keep existing links if not translating
-                  heroUpdate.links = page.hero.links
-                }
-              }
-
-              if (
-                heroNeedsUpdate ||
-                (page.hero.richText && !heroUpdate.richText) ||
-                (page.hero.links && !heroUpdate.links)
-              ) {
-                // IMPORTANT: Do NOT use removeIds() on hero!
-                // hero.links is NOT localized (shared array) - we need to preserve IDs
-                // so Payload updates existing links instead of creating new ones.
-                // Only the label field within links is localized.
-                updateData.hero = heroUpdate
-                needsUpdate = true
-              }
-            }
-
-            // Check layout
-            if (page.layout && Array.isArray(page.layout) && page.layout.length > 0) {
-              // Check if French layout exists (only if not forcing)
+            try {
+              // Check if French version exists (only if not forcing)
               if (!force) {
                 try {
                   const frenchPage = await payload.findByID({
@@ -423,59 +218,277 @@ export async function POST(req: Request) {
                     depth: 0,
                   })
 
+                  // Check if French title exists
+                  // When fetching with locale 'fr', title is a string, not a localized object
+                  const hasFrenchTitle = frenchPage.title && typeof frenchPage.title === 'string'
+
+                  // Check if French layout exists
                   const hasFrenchLayout =
                     frenchPage.layout &&
                     Array.isArray(frenchPage.layout) &&
                     frenchPage.layout.length > 0
 
-                  if (hasFrenchLayout && !needsUpdate) {
+                  if (hasFrenchTitle && hasFrenchLayout) {
                     stats.pages.skipped++
-                    continue // Skip this page if we don't need to update title either
+                    continue // Skip this page
                   }
                 } catch (_error) {
                   // French page might not exist yet, continue with translation
                 }
               }
 
-              sendProgress(
-                controller,
-                `  Translating page "${pageTitle || page.id}" layout (${page.layout.length} blocks)...`,
-              )
-              updateData.layout = await translatePageLayout(page.layout)
-              needsUpdate = true
-            }
+              let needsUpdate = false
+              const updateData: any = {}
 
-            if (needsUpdate) {
-              console.log(
-                `[backfill-translations] Updating page ${page.id} with data:`,
-                JSON.stringify(updateData, null, 2),
-              )
-              try {
-                await payload.update({
-                  collection: 'pages',
-                  id: page.id,
-                  data: updateData,
-                  locale: 'fr',
-                  context: { skipTranslation: true },
-                })
-                stats.pages.translated++
-                sendProgress(controller, `  ✓ Translated page "${pageTitle || page.id}"`)
-              } catch (error: any) {
-                console.error(`[backfill-translations] Error updating page ${page.id}:`, error)
-                console.error(
-                  `[backfill-translations] Error details:`,
-                  JSON.stringify(error, null, 2),
-                )
-                if (error.data) {
-                  console.error(
-                    `[backfill-translations] Validation errors:`,
-                    JSON.stringify(error.data, null, 2),
-                  )
+              // Get page title - when fetched with locale 'en', title is a string
+              const pageTitle =
+                typeof page.title === 'string' ? page.title : (page.title as { en?: string })?.en
+              if (pageTitle) {
+                // Check if we need to translate title
+                if (force) {
+                  sendProgress(controller, `  Translating page "${pageTitle}" title...`)
+                  updateData.title = await translateToFrench(pageTitle)
+                  needsUpdate = true
+                } else {
+                  // Check if French title exists
+                  try {
+                    const frenchPage = await payload.findByID({
+                      collection: 'pages',
+                      id: page.id,
+                      locale: 'fr',
+                      depth: 0,
+                    })
+                    // When fetching with locale 'fr', title is a string
+                    const frenchTitle =
+                      typeof frenchPage.title === 'string'
+                        ? frenchPage.title
+                        : (frenchPage.title as { fr?: string })?.fr
+                    if (!frenchTitle) {
+                      sendProgress(controller, `  Translating page "${pageTitle}" title...`)
+                      updateData.title = await translateToFrench(pageTitle)
+                      needsUpdate = true
+                    }
+                  } catch (_error) {
+                    // No French version, translate it
+                    sendProgress(controller, `  Translating page "${pageTitle}" title...`)
+                    updateData.title = await translateToFrench(pageTitle)
+                    needsUpdate = true
+                  }
                 }
-                throw error
               }
-            } else {
-              stats.pages.skipped++
+
+              // Check and translate hero
+              // Hero has localized fields: richText and links[].link.label
+              // When updating with locale 'fr', we need to provide the full structure
+              if (page.hero) {
+                let heroNeedsUpdate = false
+                const heroUpdate: any = {
+                  type: page.hero.type, // Keep non-localized fields
+                  media: page.hero.media, // Keep media reference
+                }
+
+                // Check if hero richText needs translation
+                if (page.hero.richText) {
+                  const needsRichText =
+                    force ||
+                    !(await checkFrenchField(payload, 'pages', page.id, 'hero.richText', force))
+                  if (needsRichText) {
+                    sendProgress(
+                      controller,
+                      `  Translating page "${pageTitle || page.id}" hero richText...`,
+                    )
+                    heroUpdate.richText = await translateLexicalJSON(page.hero.richText)
+                    heroNeedsUpdate = true
+                  } else {
+                    // Keep existing richText if not translating
+                    heroUpdate.richText = page.hero.richText
+                  }
+                }
+
+                // Check if hero links need translation
+                if (
+                  page.hero.links &&
+                  Array.isArray(page.hero.links) &&
+                  page.hero.links.length > 0
+                ) {
+                  // Check if French links exist
+                  let needsLinks = force
+                  if (!force) {
+                    try {
+                      const frenchPage = await payload.findByID({
+                        collection: 'pages',
+                        id: page.id,
+                        locale: 'fr',
+                        depth: 0,
+                      })
+                      const hasFrenchLinks =
+                        frenchPage.hero?.links &&
+                        Array.isArray(frenchPage.hero.links) &&
+                        frenchPage.hero.links.length > 0 &&
+                        frenchPage.hero.links.every((link: any) => {
+                          const label =
+                            typeof link.link?.label === 'string'
+                              ? link.link.label
+                              : (link.link?.label as { fr?: string })?.fr
+                          return !!label
+                        })
+                      needsLinks = !hasFrenchLinks
+                    } catch (_error) {
+                      needsLinks = true
+                    }
+                  }
+
+                  if (needsLinks) {
+                    sendProgress(
+                      controller,
+                      `  Translating page "${pageTitle || page.id}" hero links (${page.hero.links.length} links)...`,
+                    )
+                    heroUpdate.links = await Promise.all(
+                      page.hero.links.map(async (linkItem: any, index: number) => {
+                        console.log(
+                          `[backfill-translations] Original link ${index + 1}:`,
+                          JSON.stringify(linkItem, null, 2),
+                        )
+
+                        // IMPORTANT: Preserve the original link structure including ID
+                        // Only translate the label field - keep everything else intact
+                        const translatedLink: any = {
+                          ...linkItem, // Keep id and all other fields
+                          link: {
+                            ...linkItem.link, // Keep all link fields including non-localized ones
+                          },
+                        }
+
+                        // Translate the label (localized field, required)
+                        // When fetching with locale 'en', label is a string
+                        const label =
+                          typeof linkItem.link?.label === 'string'
+                            ? linkItem.link.label
+                            : (linkItem.link?.label as { en?: string })?.en
+
+                        console.log(
+                          `[backfill-translations] Link ${index + 1} original label:`,
+                          label,
+                        )
+
+                        if (label) {
+                          const translatedLabel = await translateToFrench(label)
+                          translatedLink.link.label = translatedLabel
+                          console.log(
+                            `[backfill-translations] Link ${index + 1} translated label:`,
+                            translatedLabel,
+                          )
+                        } else {
+                          // If no label found, use empty string (shouldn't happen but be safe)
+                          console.warn(`[backfill-translations] Link ${index + 1} has no label!`)
+                          translatedLink.link.label = ''
+                        }
+
+                        console.log(
+                          `[backfill-translations] Link ${index + 1} final structure:`,
+                          JSON.stringify(translatedLink, null, 2),
+                        )
+
+                        return translatedLink
+                      }),
+                    )
+                    console.log(
+                      `[backfill-translations] All translated links:`,
+                      JSON.stringify(heroUpdate.links, null, 2),
+                    )
+                    heroNeedsUpdate = true
+                  } else {
+                    // Keep existing links if not translating
+                    heroUpdate.links = page.hero.links
+                  }
+                }
+
+                if (
+                  heroNeedsUpdate ||
+                  (page.hero.richText && !heroUpdate.richText) ||
+                  (page.hero.links && !heroUpdate.links)
+                ) {
+                  // IMPORTANT: Do NOT use removeIds() on hero!
+                  // hero.links is NOT localized (shared array) - we need to preserve IDs
+                  // so Payload updates existing links instead of creating new ones.
+                  // Only the label field within links is localized.
+                  updateData.hero = heroUpdate
+                  needsUpdate = true
+                }
+              }
+
+              // Check layout
+              if (page.layout && Array.isArray(page.layout) && page.layout.length > 0) {
+                // Check if French layout exists (only if not forcing)
+                if (!force) {
+                  try {
+                    const frenchPage = await payload.findByID({
+                      collection: 'pages',
+                      id: page.id,
+                      locale: 'fr',
+                      depth: 0,
+                    })
+
+                    const hasFrenchLayout =
+                      frenchPage.layout &&
+                      Array.isArray(frenchPage.layout) &&
+                      frenchPage.layout.length > 0
+
+                    if (hasFrenchLayout && !needsUpdate) {
+                      stats.pages.skipped++
+                      continue // Skip this page if we don't need to update title either
+                    }
+                  } catch (_error) {
+                    // French page might not exist yet, continue with translation
+                  }
+                }
+
+                sendProgress(
+                  controller,
+                  `  Translating page "${pageTitle || page.id}" layout (${page.layout.length} blocks)...`,
+                )
+                updateData.layout = await translatePageLayout(page.layout)
+                needsUpdate = true
+              }
+
+              if (needsUpdate) {
+                console.log(
+                  `[backfill-translations] Updating page ${page.id} with data:`,
+                  JSON.stringify(updateData, null, 2),
+                )
+                try {
+                  await payload.update({
+                    collection: 'pages',
+                    id: page.id,
+                    data: updateData,
+                    locale: 'fr',
+                    context: { skipTranslation: true },
+                  })
+                  stats.pages.translated++
+                  sendProgress(controller, `  ✓ Translated page "${pageTitle || page.id}"`)
+                } catch (error: any) {
+                  console.error(`[backfill-translations] Error updating page ${page.id}:`, error)
+                  console.error(
+                    `[backfill-translations] Error details:`,
+                    JSON.stringify(error, null, 2),
+                  )
+                  if (error.data) {
+                    console.error(
+                      `[backfill-translations] Validation errors:`,
+                      JSON.stringify(error.data, null, 2),
+                    )
+                  }
+                  throw error
+                }
+              } else {
+                stats.pages.skipped++
+              }
+            } catch (error) {
+              // One document that cannot be translated is skipped, not the whole run.
+              // Its French stays empty, so the next run tries it again.
+              if (!(error instanceof TranslationFailedError)) throw error
+              stats.pages.failed++
+              sendProgress(controller, `  ✗ Skipped pages ${page.id}: ${error.message}`)
             }
           }
 
@@ -491,45 +504,53 @@ export async function POST(req: Request) {
           stats.events.total = events.totalDocs
 
           for (const event of events.docs) {
-            // When fetching with locale 'en', title is a string
-            const eventTitle =
-              typeof event.title === 'string' ? event.title : (event.title as { en?: string })?.en
-            let needsUpdate = false
-            const updateData: any = {}
+            try {
+              // When fetching with locale 'en', title is a string
+              const eventTitle =
+                typeof event.title === 'string' ? event.title : (event.title as { en?: string })?.en
+              let needsUpdate = false
+              const updateData: any = {}
 
-            if (
-              eventTitle &&
-              !(await checkFrenchField(payload, 'events', event.id, 'title', force))
-            ) {
-              sendProgress(controller, `  Translating event "${eventTitle}" title...`)
-              updateData.title = await translateToFrench(eventTitle)
-              needsUpdate = true
-            }
+              if (
+                eventTitle &&
+                !(await checkFrenchField(payload, 'events', event.id, 'title', force))
+              ) {
+                sendProgress(controller, `  Translating event "${eventTitle}" title...`)
+                updateData.title = await translateToFrench(eventTitle)
+                needsUpdate = true
+              }
 
-            if (
-              event.description &&
-              !(await checkFrenchField(payload, 'events', event.id, 'description', force))
-            ) {
-              sendProgress(
-                controller,
-                `  Translating event "${eventTitle || event.id}" description...`,
-              )
-              updateData.description = await translateLexicalJSON(event.description)
-              needsUpdate = true
-            }
+              if (
+                event.description &&
+                !(await checkFrenchField(payload, 'events', event.id, 'description', force))
+              ) {
+                sendProgress(
+                  controller,
+                  `  Translating event "${eventTitle || event.id}" description...`,
+                )
+                updateData.description = await translateLexicalJSON(event.description)
+                needsUpdate = true
+              }
 
-            if (needsUpdate) {
-              await payload.update({
-                collection: 'events',
-                id: event.id,
-                data: updateData,
-                locale: 'fr',
-                context: { skipTranslation: true },
-              })
-              stats.events.translated++
-              sendProgress(controller, `  ✓ Translated event "${eventTitle || event.id}"`)
-            } else {
-              stats.events.skipped++
+              if (needsUpdate) {
+                await payload.update({
+                  collection: 'events',
+                  id: event.id,
+                  data: updateData,
+                  locale: 'fr',
+                  context: { skipTranslation: true },
+                })
+                stats.events.translated++
+                sendProgress(controller, `  ✓ Translated event "${eventTitle || event.id}"`)
+              } else {
+                stats.events.skipped++
+              }
+            } catch (error) {
+              // One document that cannot be translated is skipped, not the whole run.
+              // Its French stays empty, so the next run tries it again.
+              if (!(error instanceof TranslationFailedError)) throw error
+              stats.events.failed++
+              sendProgress(controller, `  ✗ Skipped events ${event.id}: ${error.message}`)
             }
           }
 
@@ -545,47 +566,55 @@ export async function POST(req: Request) {
           stats.news.total = newsItems.totalDocs
 
           for (const newsItem of newsItems.docs) {
-            // When fetching with locale 'en', title is a string
-            const newsTitle =
-              typeof newsItem.title === 'string'
-                ? newsItem.title
-                : (newsItem.title as { en?: string })?.en
-            let needsUpdate = false
-            const updateData: any = {}
+            try {
+              // When fetching with locale 'en', title is a string
+              const newsTitle =
+                typeof newsItem.title === 'string'
+                  ? newsItem.title
+                  : (newsItem.title as { en?: string })?.en
+              let needsUpdate = false
+              const updateData: any = {}
 
-            if (
-              newsTitle &&
-              !(await checkFrenchField(payload, 'news', newsItem.id, 'title', force))
-            ) {
-              sendProgress(controller, `  Translating news item "${newsTitle}" title...`)
-              updateData.title = await translateToFrench(newsTitle)
-              needsUpdate = true
-            }
+              if (
+                newsTitle &&
+                !(await checkFrenchField(payload, 'news', newsItem.id, 'title', force))
+              ) {
+                sendProgress(controller, `  Translating news item "${newsTitle}" title...`)
+                updateData.title = await translateToFrench(newsTitle)
+                needsUpdate = true
+              }
 
-            if (
-              newsItem.content &&
-              !(await checkFrenchField(payload, 'news', newsItem.id, 'content', force))
-            ) {
-              sendProgress(
-                controller,
-                `  Translating news item "${newsTitle || newsItem.id}" content...`,
-              )
-              updateData.content = await translateLexicalJSON(newsItem.content)
-              needsUpdate = true
-            }
+              if (
+                newsItem.content &&
+                !(await checkFrenchField(payload, 'news', newsItem.id, 'content', force))
+              ) {
+                sendProgress(
+                  controller,
+                  `  Translating news item "${newsTitle || newsItem.id}" content...`,
+                )
+                updateData.content = await translateLexicalJSON(newsItem.content)
+                needsUpdate = true
+              }
 
-            if (needsUpdate) {
-              await payload.update({
-                collection: 'news',
-                id: newsItem.id,
-                data: updateData,
-                locale: 'fr',
-                context: { skipTranslation: true },
-              })
-              stats.news.translated++
-              sendProgress(controller, `  ✓ Translated news item "${newsTitle || newsItem.id}"`)
-            } else {
-              stats.news.skipped++
+              if (needsUpdate) {
+                await payload.update({
+                  collection: 'news',
+                  id: newsItem.id,
+                  data: updateData,
+                  locale: 'fr',
+                  context: { skipTranslation: true },
+                })
+                stats.news.translated++
+                sendProgress(controller, `  ✓ Translated news item "${newsTitle || newsItem.id}"`)
+              } else {
+                stats.news.skipped++
+              }
+            } catch (error) {
+              // One document that cannot be translated is skipped, not the whole run.
+              // Its French stays empty, so the next run tries it again.
+              if (!(error instanceof TranslationFailedError)) throw error
+              stats.news.failed++
+              sendProgress(controller, `  ✗ Skipped news ${newsItem.id}: ${error.message}`)
             }
           }
 
@@ -601,33 +630,44 @@ export async function POST(req: Request) {
           stats.businesses.total = businesses.totalDocs
 
           for (const business of businesses.docs) {
-            let needsUpdate = false
-            const updateData: any = {}
+            try {
+              let needsUpdate = false
+              const updateData: any = {}
 
-            if (
-              business.description &&
-              !(await checkFrenchField(payload, 'businesses', business.id, 'description', force))
-            ) {
-              sendProgress(
-                controller,
-                `  Translating business "${business.name || business.id}" description...`,
-              )
-              updateData.description = await translateLexicalJSON(business.description)
-              needsUpdate = true
-            }
+              if (
+                business.description &&
+                !(await checkFrenchField(payload, 'businesses', business.id, 'description', force))
+              ) {
+                sendProgress(
+                  controller,
+                  `  Translating business "${business.name || business.id}" description...`,
+                )
+                updateData.description = await translateLexicalJSON(business.description)
+                needsUpdate = true
+              }
 
-            if (needsUpdate) {
-              await payload.update({
-                collection: 'businesses',
-                id: business.id,
-                data: updateData,
-                locale: 'fr',
-                context: { skipTranslation: true },
-              })
-              stats.businesses.translated++
-              sendProgress(controller, `  ✓ Translated business "${business.name || business.id}"`)
-            } else {
-              stats.businesses.skipped++
+              if (needsUpdate) {
+                await payload.update({
+                  collection: 'businesses',
+                  id: business.id,
+                  data: updateData,
+                  locale: 'fr',
+                  context: { skipTranslation: true },
+                })
+                stats.businesses.translated++
+                sendProgress(
+                  controller,
+                  `  ✓ Translated business "${business.name || business.id}"`,
+                )
+              } else {
+                stats.businesses.skipped++
+              }
+            } catch (error) {
+              // One document that cannot be translated is skipped, not the whole run.
+              // Its French stays empty, so the next run tries it again.
+              if (!(error instanceof TranslationFailedError)) throw error
+              stats.businesses.failed++
+              sendProgress(controller, `  ✗ Skipped businesses ${business.id}: ${error.message}`)
             }
           }
 
@@ -816,10 +856,10 @@ export async function POST(req: Request) {
 ✅ Translation backfill complete!
 
 Summary:
-- Pages: ${stats.pages.translated} translated, ${stats.pages.skipped} skipped (${stats.pages.total} total)
-- Events: ${stats.events.translated} translated, ${stats.events.skipped} skipped (${stats.events.total} total)
-- News: ${stats.news.translated} translated, ${stats.news.skipped} skipped (${stats.news.total} total)
-- Businesses: ${stats.businesses.translated} translated, ${stats.businesses.skipped} skipped (${stats.businesses.total} total)
+- Pages: ${stats.pages.translated} translated, ${stats.pages.skipped} skipped, ${stats.pages.failed} failed (${stats.pages.total} total)
+- Events: ${stats.events.translated} translated, ${stats.events.skipped} skipped, ${stats.events.failed} failed (${stats.events.total} total)
+- News: ${stats.news.translated} translated, ${stats.news.skipped} skipped, ${stats.news.failed} failed (${stats.news.total} total)
+- Businesses: ${stats.businesses.translated} translated, ${stats.businesses.skipped} skipped, ${stats.businesses.failed} failed (${stats.businesses.total} total)
 - Header: ${stats.header.translated ? 'translated' : 'skipped'}
 - Footer: ${stats.footer.translated ? 'translated' : 'skipped'}
           `.trim()
