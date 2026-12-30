@@ -81,6 +81,30 @@ TRANSLATION_API_KEY=not-needed
 
 **Note:** Replace `192.168.x.x` with your LLM server's IP address.
 
+Optional tuning:
+
+```env
+# Per-request timeout, counted once the request is sent. Default 120000 (2 min).
+TRANSLATION_TIMEOUT_MS=120000
+# Requests in flight at once across the whole app. Default 2; match the
+# model's parallel slots on the LLM server, or extra requests just queue there.
+TRANSLATION_CONCURRENCY=2
+```
+
+When any piece of a field cannot be translated (timeout, error, or an empty
+reply), the translate functions throw `TranslationFailedError` and **nothing is
+saved to the French field**. The hooks catch it and let the English save go
+through, so editing never fails because of translation. Visitors to the French
+site see the English (localization `fallback: true`), and the next publish
+tries again. Each failure is logged as `FAILED` and reported to Bugsink as
+"Translation failed; French not saved", tagged with the reason. The backfill
+route skips such documents, counts them as failed, and retries them next run.
+
+Before 2026-12-30 a failure returned the English, which was then saved as the
+French text and never retried. If a French page shows English, clear its French
+text and re-save, or run the backfill route with `?force=true` (which
+overwrites all French).
+
 ## Adding Auto-Translation to Collections
 
 The Events collection already has auto-translation enabled. To add it to other collections:
